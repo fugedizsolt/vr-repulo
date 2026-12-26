@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Low-poly repülő – WebXR teszt (Meta Quest 3)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: sans-serif; }
+  canvas { width: 100%; height: 100%; display: block; }
+  #panel { position: absolute; top: 12px; left: 12px; color: #fff; background: rgba(0,0,0,.65);
+           padding: 12px 16px; border-radius: 8px; max-width: 460px; font-size: 14px; line-height: 1.4; }
+  #xrButton { font-size: 22px; padding: 14px 28px; margin: 10px 0; cursor: pointer; }
+  #xrButton:disabled { opacity: .5; cursor: default; }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+<div id="panel">
+  <b>Low-poly repülő – WebXR teszt</b>
+  <div id="status">Ellenőrzés…</div>
+  <button id="xrButton" type="button" disabled>Belépés VR-be</button>
+  <div id="speedInfo"></div>
+  <div><b>Quest kontrollerek:</b> bal stick = előre/hátra + oldalazás, jobb stick = fordulás/bólintás,
+       jobb ravasz = fel, bal ravasz = le, A/B = dőlés (roll), markolat (grip) = fék.</div>
+  <div><b>Asztali teszt:</b> W/S előre-hátra, A/D oldalazás, R/F fel-le, nyilak = fordulás, Q/E = dőlés, Space = fék.</div>
+</div>
+<script>
+"use strict";
+
+// ====================== ÁLLÍTHATÓ PARAMÉTEREK ======================
+const CONFIG = {
+  maxSpeed: 25,            // maximális sebesség (m/s) – VR-ben óvatosan növeld!
+  acceleration: 18,        // gyorsulás (m/s^2)
+  damping: 1.2,            // automatikus lassulás, ha nincs tolóerő (1/s); 0 = megtartja a sebességet
+  brakeDamping: 4.0,       // lassulás fék közben (1/s)
+  yawRateDeg: 55,          // fordulás szögsebessége (fok/s)
+  pitchRateDeg: 45,        // bólintás szögsebessége (fok/s)
+  rollRateDeg: 60,         // dőlés szögsebessége (fok/s)
+  invertPitch: false,      // true = repülőgépes fordítás ki/be
+  deadzone: 0.15,          // stick holtjáték
+  terrainSize: 2000,       // táj mérete (m)
+  terrainCells: 160,       // rácsfelbontás (cellák száma egy oldalon) – Questen ne vidd túl magasra
+  terrainHeight: 140,      // hegyek magassága
+  waterLevel: 0,           // vízszint
+  treeCount: 700,          // fák száma
+  seed: 12345,             // táj SEED
+  startHeight: 70,         // kezdő magasság
+  fogDensity: 0.0012,      // köd sűrűsége
+  skyColor: [0.62, 0.78, 0.95]
+};
+// ===================================================================
+
+const canvas = document.getElementById('glCanvas');
+const statusElement = document.getElementById('status');
+const xrButton = document.getElementById('xrButton');
+const speedInfo = document.getElementById('speedInfo');
+
+const gl = canvas.getContext('webgl2', { xrCompatible: true, antialias: true });
+if (!gl) { statusElement.textContent = 'Hiba: a böngésző nem támogatja a WebGL2-t.'; throw new Error('No WebGL2'); }
+
+// ---------- Mátrix- és kvaternió-segédfüggvények (oszlopfolytonos) ----------
+function mat4Perspective(fovY, aspect, near, far) {
+  const focal = 1 / Math.tan(fovY / 2), rangeInv = 1 / (near - far);
+  return new Float32Array([focal / aspect,0,0,0, 0,focal,0,0, 0,0,(far + near) * rangeInv,-1, 0,0,2 * far * near * rangeInv,0]);
+}
+function mat4Multiply(left, right) {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) {
+    for (let row = 0; row < 4; row++) {
+      let sum = 0;
+      for (let inner = 0; inner < 4; inner++) sum += left[inner * 4 + row] * right[col * 4 + inner];
+      out[col * 4 + row] = sum;
+    }
+  }
+  return out;
+}
+function mat4Invert(mat) {
+  const a00 = mat[0], a01 = mat[1], a02 = mat[2], a03 = mat[3];
+  const a10 = mat[4], a11 = mat[5], a12 = mat[6], a13 = mat[7];
+  const a20 = mat[8], a21 = mat[9], a22 = mat[10], a23 = mat[11];
+  const a30 = mat[12], a31 = mat[13], a32 = mat[14], a33 = mat[15];
+  const b00 = a00 * a11 - a01 * a10, b01 = a00 * a12 - a02 * a10, b02 = a00 * a13 - a03 * a10;
+  const b03 = a01 * a12 - a02 * a11, b04 = a01 * a13 - a03 * a11, b05 = a02 * a13 - a03 * a12;
+  const b06 = a20 * a31 - a21 * a30, b07 = a20 * a32 - a22 * a30, b08 = a20 * a33 - a23 * a30;
+  const b09 = a21 * a32 - a22 * a31, b10 = a21 * a33 - a23 * a31, b11 = a22 * a33 - a23 * a32;
+  let det = b00 * b11 - b01 * b10 + b02 * b09 + b03 * b08 - b04 * b07 + b05 * b06;
+  if (!det) return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  det = 1 / det;
+  return new Float32Array([
+    (a11 * b11 - a12 * b10 + a13 * b09) * det, (a02 * b10 - a01 * b11 - a03 * b09) * det,
+    (a31 * b05 - a32 * b04 + a33 * b03) * det, (a22 * b04 - a21 * b05 - a23 * b03) * det,
+    (a12 * b08 - a10 * b11 - a13 * b07) * det, (a00 * b11 - a02 * b08 + a03 * b07) * det,
+    (a32 * b02 - a30 * b05 - a33 * b01) * det, (a20 * b05 - a22 * b02 + a23 * b01) * det,
+    (a10 * b10 - a11 * b08 + a13 * b06) * det, (a01 * b08 - a00 * b10 - a03 * b06) * det,
+    (a30 * b04 - a31 * b02 + a33 * b00) * det, (a21 * b02 - a20 * b04 - a23 * b00) * det,
+    (a11 * b07 - a10 * b09 - a12 * b06) * det, (a00 * b09 - a01 * b07 + a02 * b06) * det,
+    (a31 * b01 - a30 * b03 - a32 * b00) * det, (a20 * b03 - a21 * b01 + a22 * b00) * det
+  ]);
+}
+function mat4FromQuatTranslation(quat, pos) {
+  const [qx, qy, qz, qw] = quat;
+  const x2 = qx + qx, y2 = qy + qy, z2 = qz + qz;
+  const xx = qx * x2, xy = qx * y2, xz = qx * z2, yy = qy * y2, yz = qy * z2, zz = qz * z2;
+  const wx = qw * x2, wy = qw * y2, wz = qw * z2;
+  return new Float32Array([
+    1 - (yy + zz), xy + wz, xz - wy, 0,
+    xy - wz, 1 - (xx + zz), yz + wx, 0,
+    xz + wy, yz - wx, 1 - (xx + yy), 0,
+    pos[0], pos[1], pos[2], 1
+  ]);
+}
+function quatMultiply(left, right) {
+  const [ax, ay, az, aw] = left, [bx, by, bz, bw] = right;
+  return [ax * bw + aw * bx + ay * bz - az * by, ay * bw + aw * by + az * bx - ax * bz,
+          az * bw + aw * bz + ax * by - ay * bx, aw * bw - ax * bx - ay * by - az * bz];
+}
+function quatFromAxisAngle(axis, angle) {
+  const half = angle / 2, sinHalf = Math.sin(half);
+  return [axis[0] * sinHalf, axis[1] * sinHalf, axis[2] * sinHalf, Math.cos(half)];
+}
+function quatNormalize(quat) {
+  const len = Math.hypot(quat[0], quat[1], quat[2], quat[3]) || 1;
+  return [quat[0] / len, quat[1] / len, quat[2] / len, quat[3] / len];
+}
+function cross(vecA, vecB) {
+  return [vecA[1] * vecB[2] - vecA[2] * vecB[1], vecA[2] * vecB[0] - vecA[0] * vecB[2], vecA[0] * vecB[1] - vecA[1] * vecB[0]];
+}
+function quatRotateVector(quat, vec) {
+  const qv = [quat[0], quat[1], quat[2]];
+  const twice = cross(qv, vec).map(value => value * 2);
+  const extra = cross(qv, twice);
+  return [vec[0] + quat[3] * twice[0] + extra[0], vec[1] + quat[3] * twice[1] + extra[1], vec[2] + quat[3] * twice[2] + extra[2]];
+}
+
+// ---------- Determinisztikus zaj a tájhoz (SEED alapján) ----------
+function hash2(ix, iz, salt) {
+  let hashValue = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(CONFIG.seed + (salt || 0), 1442695041)) | 0;
+  hashValue = Math.imul(hashValue ^ (hashValue >>> 13), 1274126177);
+  hashValue = hashValue ^ (hashValue >>> 16);
+  return (hashValue >>> 0) / 4294967295;
+}
+function valueNoise(posX, posZ) {
+  const cellX = Math.floor(posX), cellZ = Math.floor(posZ);
+  const fracX = posX - cellX, fracZ = posZ - cellZ;
+  const smoothX = fracX * fracX * (3 - 2 * fracX), smoothZ = fracZ * fracZ * (3 - 2 * fracZ);
+  const v00 = hash2(cellX, cellZ), v10 = hash2(cellX + 1, cellZ);
+  const v01 = hash2(cellX, cellZ + 1), v11 = hash2(cellX + 1, cellZ + 1);
+  const top = v00 + (v10 - v00) * smoothX, bottom = v01 + (v11 - v01) * smoothX;
+  return top + (bottom - top) * smoothZ;
+}
+function heightAt(posX, posZ) {
+  let sum = 0, amplitude = 1, frequency = 1 / 450, norm = 0;
+  for (let octave = 0; octave < 5; octave++) {
+    sum += valueNoise(posX * frequency + octave * 17.3, posZ * frequency - octave * 9.1) * amplitude;
+    norm += amplitude; amplitude *= 0.5; frequency *= 2.1;
+  }
+  const normalized = sum / norm;
+  return (normalized - 0.42) * CONFIG.terrainHeight * 2.2;
+}
+
+// ---------- Geometria ----------
+const vertexData = [];
+function pushTriangle(p0, p1, p2, color) {
+  let normal = cross([p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]]);
+  if (normal[1] < 0) normal = normal.map(value => -value);
+  const len = Math.hypot(normal[0], normal[1], normal[2]) || 1;
+  normal = normal.map(value => value / len);
+  for (const point of [p0, p1, p2]) vertexData.push(point[0], point[1], point[2], normal[0], normal[1], normal[2], color[0], color[1], color[2]);
+}
+function terrainColor(height, variation) {
+  const shade = 0.9 + variation * 0.2;
+  let base;
+  if (height < CONFIG.waterLevel + 3) base = [0.85, 0.80, 0.55];
+  else if (height < 55) base = [0.30, 0.58, 0.24];
+  else if (height < 105) base = [0.50, 0.46, 0.40];
+  else base = [0.95, 0.95, 0.97];
+  return base.map(value => value * shade);
+}
+function buildWorld() {
+  const cells = CONFIG.terrainCells, size = CONFIG.terrainSize, step = size / cells, half = size / 2;
+  for (let row = 0; row < cells; row++) {
+    for (let col = 0; col < cells; col++) {
+      const x0 = -half + col * step, z0 = -half + row * step, x1 = x0 + step, z1 = z0 + step;
+      const pA = [x0, heightAt(x0, z0), z0], pB = [x1, heightAt(x1, z0), z0];
+      const pC = [x0, heightAt(x0, z1), z1], pD = [x1, heightAt(x1, z1), z1];
+      pushTriangle(pA, pC, pB, terrainColor((pA[1] + pB[1] + pC[1]) / 3, hash2(col, row, 1)));
+      pushTriangle(pB, pC, pD, terrainColor((pB[1] + pC[1] + pD[1]) / 3, hash2(col, row, 2)));
+    }
+  }
+  // víz
+  const waterHalf = half * 1.6, waterY = CONFIG.waterLevel, waterColor = [0.16, 0.42, 0.72];
+  pushTriangle([-waterHalf, waterY, -waterHalf], [-waterHalf, waterY, waterHalf], [waterHalf, waterY, -waterHalf], waterColor);
+  pushTriangle([waterHalf, waterY, -waterHalf], [-waterHalf, waterY, waterHalf], [waterHalf, waterY, waterHalf], waterColor);
+  // fák (low-poly gúlák) – VR-ben fontos térbeli viszonyítási pontok
+  let placed = 0;
+  for (let attempt = 0; attempt < CONFIG.treeCount * 6 && placed < CONFIG.treeCount; attempt++) {
+    const treeX = (hash2(attempt, 0, 7) - 0.5) * size * 0.95, treeZ = (hash2(attempt, 1, 7) - 0.5) * size * 0.95;
+    const groundY = heightAt(treeX, treeZ);
+    if (groundY < CONFIG.waterLevel + 4 || groundY > 55) continue;
+    const radius = 3 + hash2(attempt, 2, 7) * 2, treeHeight = 10 + hash2(attempt, 3, 7) * 8;
+    const apex = [treeX, groundY + treeHeight, treeZ];
+    const corners = [[treeX - radius, groundY, treeZ - radius], [treeX + radius, groundY, treeZ - radius],
+                     [treeX + radius, groundY, treeZ + radius], [treeX - radius, groundY, treeZ + radius]];
+    const treeColor = [0.12, 0.38 + hash2(attempt, 4, 7) * 0.1, 0.16];
+    for (let side = 0; side < 4; side++) pushTriangle(corners[side], corners[(side + 1) % 4], apex, treeColor);
+    placed++;
+  }
+}
+buildWorld();
+const vertexCount = vertexData.length / 9;
+
+// ---------- Shaderek ----------
+const vertexSource = `#version 300 es
+in vec3 aPosition; in vec3 aNormal; in vec3 aColor;
+uniform mat4 uProjection; uniform mat4 uView;
+out vec3 vNormal; out vec3 vColor; out float vDistance;
+void main() {
+  vec4 viewPos = uView * vec4(aPosition, 1.0);
+  vDistance = length(viewPos.xyz);
+  vNormal = aNormal; vColor = aColor;
+  gl_Position = uProjection * viewPos;
+}`;
+const fragmentSource = `#version 300 es
+precision highp float;
+in vec3 vNormal; in vec3 vColor; in float vDistance;
+uniform vec3 uLightDir; uniform vec3 uFogColor; uniform float uFogDensity;
+out vec4 outColor;
+void main() {
+  float diffuse = max(dot(normalize(vNormal), uLightDir), 0.0);
+  vec3 lit = vColor * (0.35 + 0.65 * diffuse);
+  float fog = 1.0 - exp(-pow(vDistance * uFogDensity, 2.0));
+  outColor = vec4(mix(lit, uFogColor, clamp(fog, 0.0, 1.0)), 1.0);
+}`;
+function compileShader(type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source); gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+  return shader;
+}
+const program = gl.createProgram();
+gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vertexSource));
+gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fragmentSource));
+gl.linkProgram(program);
+if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+const uniforms = {
+  projection: gl.getUniformLocation(program, 'uProjection'), view: gl.getUniformLocation(program, 'uView'),
+  lightDir: gl.getUniformLocation(program, 'uLightDir'), fogColor: gl.getUniformLocation(program, 'uFogColor'),
+  fogDensity: gl.getUniformLocation(program, 'uFogDensity')
+};
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const vertexBuffer = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuffer);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertexData), gl.STATIC_DRAW);
+const stride = 9 * 4;
+[['aPosition', 0], ['aNormal', 12], ['aColor', 24]].forEach(([name, offset]) => {
+  const location = gl.getAttribLocation(program, name);
+  gl.enableVertexAttribArray(location);
+  gl.vertexAttribPointer(location, 3, gl.FLOAT, false, stride, offset);
+});
+vertexData.length = 0; // memória felszabadítása
+
+// ---------- Repülő állapota ----------
+const ship = { position: [0, CONFIG.startHeight, 0], orientation: [0, 0, 0, 1], velocity: [0, 0, 0] };
+ship.position[1] = Math.max(heightAt(0, 0), CONFIG.waterLevel) + CONFIG.startHeight;
+const lightDirection = (() => { const dir = [0.4, 0.8, 0.3]; const len = Math.hypot(...dir); return dir.map(value => value / len); })();
+
+function updateShip(deltaTime, input) {
+  const toRad = Math.PI / 180;
+  const pitchSign = CONFIG.invertPitch ? -1 : 1;
+  const rotations = [
+    [[0, 1, 0], input.yaw * CONFIG.yawRateDeg * toRad * deltaTime],
+    [[1, 0, 0], input.pitch * pitchSign * CONFIG.pitchRateDeg * toRad * deltaTime],
+    [[0, 0, 1], input.roll * CONFIG.rollRateDeg * toRad * deltaTime]
+  ];
+  for (const [axis, angle] of rotations) if (angle) ship.orientation = quatMultiply(ship.orientation, quatFromAxisAngle(axis, angle));
+  ship.orientation = quatNormalize(ship.orientation);
+
+  const localThrust = [input.strafe, input.lift, -input.thrust];
+  const worldThrust = quatRotateVector(ship.orientation, localThrust);
+  for (let axisIndex = 0; axisIndex < 3; axisIndex++) ship.velocity[axisIndex] += worldThrust[axisIndex] * CONFIG.acceleration * deltaTime;
+
+  const hasThrust = Math.abs(input.thrust) + Math.abs(input.strafe) + Math.abs(input.lift) > 0.01;
+  const dampingRate = input.brake ? CONFIG.brakeDamping : (hasThrust ? 0 : CONFIG.damping);
+  const dampingFactor = Math.exp(-dampingRate * deltaTime);
+  ship.velocity = ship.velocity.map(value => value * dampingFactor);
+  const speed = Math.hypot(...ship.velocity);
+  if (speed > CONFIG.maxSpeed) ship.velocity = ship.velocity.map(value => value * CONFIG.maxSpeed / speed);
+  for (let axisIndex = 0; axisIndex < 3; axisIndex++) ship.position[axisIndex] += ship.velocity[axisIndex] * deltaTime;
+
+  const limit = CONFIG.terrainSize / 2 * 0.95;
+  ship.position[0] = Math.max(-limit, Math.min(limit, ship.position[0]));
+  ship.position[2] = Math.max(-limit, Math.min(limit, ship.position[2]));
+  const minY = Math.max(heightAt(ship.position[0], ship.position[2]), CONFIG.waterLevel) + 3;
+  if (ship.position[1] < minY) { ship.position[1] = minY; if (ship.velocity[1] < 0) ship.velocity[1] = 0; }
+}
+
+// ---------- Bemenet ----------
+const keysDown = new Set();
+window.addEventListener('keydown', keyEvent => keysDown.add(keyEvent.code));
+window.addEventListener('keyup', keyEvent => keysDown.delete(keyEvent.code));
+function axisFromKeys(positive, negative) { return (keysDown.has(positive) ? 1 : 0) - (keysDown.has(negative) ? 1 : 0); }
+function applyDeadzone(value) { return Math.abs(value) < CONFIG.deadzone ? 0 : value; }
+function emptyInput() { return { thrust: 0, strafe: 0, lift: 0, yaw: 0, pitch: 0, roll: 0, brake: false }; }
+
+function readKeyboardInput() {
+  const input = emptyInput();
+  input.thrust = axisFromKeys('KeyW', 'KeyS');
+  input.strafe = axisFromKeys('KeyD', 'KeyA');
+  input.lift = axisFromKeys('KeyR', 'KeyF');
+  input.yaw = axisFromKeys('ArrowLeft', 'ArrowRight');
+  input.pitch = axisFromKeys('ArrowUp', 'ArrowDown');
+  input.roll = axisFromKeys('KeyQ', 'KeyE');
+  input.brake = keysDown.has('Space');
+  return input;
+}
+function buttonValue(pad, index) { return pad.buttons[index] ? pad.buttons[index].value : 0; }
+function readXRInput(session) {
+  const input = emptyInput();
+  for (const source of session.inputSources) {
+    const pad = source.gamepad;
+    if (!pad) continue;
+    const stickX = pad.axes.length >= 4 ? applyDeadzone(pad.axes[2]) : 0;
+    const stickY = pad.axes.length >= 4 ? applyDeadzone(pad.axes[3]) : 0;
+    if (buttonValue(pad, 1) > 0.5) input.brake = true;   // markolat (grip)
+    if (source.handedness === 'left') {
+      input.thrust = -stickY;
+      input.strafe = stickX;
+      input.lift -= buttonValue(pad, 0);                 // bal ravasz = le
+    } else if (source.handedness === 'right') {
+      input.yaw = -stickX;
+      input.pitch = -stickY;
+      input.lift += buttonValue(pad, 0);                 // jobb ravasz = fel
+      input.roll = buttonValue(pad, 4) - buttonValue(pad, 5); // A / B
+    }
+  }
+  return input;
+}
+
+// ---------- Rajzolás ----------
+function drawScene(projectionMatrix, viewMatrix) {
+  gl.useProgram(program);
+  gl.bindVertexArray(vao);
+  gl.uniformMatrix4fv(uniforms.projection, false, projectionMatrix);
+  gl.uniformMatrix4fv(uniforms.view, false, viewMatrix);
+  gl.uniform3fv(uniforms.lightDir, lightDirection);
+  gl.uniform3fv(uniforms.fogColor, CONFIG.skyColor);
+  gl.uniform1f(uniforms.fogDensity, CONFIG.fogDensity);
+  gl.drawArrays(gl.TRIANGLES, 0, vertexCount);
+}
+function prepareFrame() {
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(CONFIG.skyColor[0], CONFIG.skyColor[1], CONFIG.skyColor[2], 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+// ---------- Asztali ciklus ----------
+let xrSession = null;
+let lastDesktopTime = null;
+function desktopFrame(timestamp) {
+  requestAnimationFrame(desktopFrame);
+  if (xrSession) { lastDesktopTime = null; return; }
+  const deltaTime = lastDesktopTime === null ? 0 : Math.min((timestamp - lastDesktopTime) / 1000, 0.05);
+  lastDesktopTime = timestamp;
+  updateShip(deltaTime, readKeyboardInput());
+  const pixelRatio = Math.min(window.devicePixelRatio || 1, 2);
+  const width = Math.floor(canvas.clientWidth * pixelRatio), height = Math.floor(canvas.clientHeight * pixelRatio);
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  prepareFrame();
+  const projection = mat4Perspective(70 * Math.PI / 180, canvas.width / Math.max(canvas.height, 1), 0.1, 3000);
+  drawScene(projection, mat4Invert(mat4FromQuatTranslation(ship.orientation, ship.position)));
+  speedInfo.textContent = 'Sebesség: ' + Math.hypot(...ship.velocity).toFixed(1) + ' m/s';
+}
+requestAnimationFrame(desktopFrame);
+
+// ---------- WebXR ----------
+let xrRefSpace = null;
+let lastXRTime = null;
+function onXRFrame(timestamp, frame) {
+  const session = frame.session;
+  session.requestAnimationFrame(onXRFrame);
+  const deltaTime = lastXRTime === null ? 0 : Math.min((timestamp - lastXRTime) / 1000, 0.05);
+  lastXRTime = timestamp;
+  updateShip(deltaTime, readXRInput(session));
+  const pose = frame.getViewerPose(xrRefSpace);
+  if (!pose) return;
+  const layer = session.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  prepareFrame();
+  const shipMatrix = mat4FromQuatTranslation(ship.orientation, ship.position);
+  for (const view of pose.views) {
+    const viewport = layer.getViewport(view);
+    gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
+    // szem világbeli pozíciója = repülő transzformáció * fej/szem transzformáció
+    const eyeWorld = mat4Multiply(shipMatrix, view.transform.matrix);
+    drawScene(view.projectionMatrix, mat4Invert(eyeWorld));
+  }
+}
+async function startXR() {
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr');
+    xrSession = session;
+    await gl.makeXRCompatible();
+    session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl), depthNear: 0.1, depthFar: 3000 });
+    xrRefSpace = await session.requestReferenceSpace('local');
+    session.addEventListener('end', () => { xrSession = null; lastXRTime = null; xrButton.textContent = 'Belépés VR-be'; });
+    lastXRTime = null;
+    session.requestAnimationFrame(onXRFrame);
+    xrButton.textContent = 'Kilépés VR-ből';
+  } catch (exc) {
+    xrSession = null;
+    statusElement.textContent = 'VR indítási hiba: ' + exc.message;
+  }
+}
+xrButton.addEventListener('click', () => { if (xrSession) xrSession.end(); else startXR(); });
+
+if (!window.isSecureContext) {
+  statusElement.textContent = 'Nem biztonságos kapcsolat: a WebXR-hez HTTPS (vagy localhost) kell. Asztali mód működik.';
+} else if (!navigator.xr) {
+  statusElement.textContent = 'Ez a böngésző nem támogatja a WebXR-t. Asztali mód működik.';
+} else {
+  navigator.xr.isSessionSupported('immersive-vr').then(supported => {
+    statusElement.textContent = supported ? 'WebXR elérhető – nyomd meg a gombot.' : 'Immersive VR nem támogatott ezen az eszközön. Asztali mód működik.';
+    xrButton.disabled = !supported;
+  }).catch(exc => { statusElement.textContent = 'WebXR ellenőrzési hiba: ' + exc.message; });
+}
+statusElement.textContent += ' (' + vertexCount + ' csúcspont)';
+</script>
+</body>
+</html>
